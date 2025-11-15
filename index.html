@@ -1,0 +1,1211 @@
+<!DOCTYPE html> 
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ChitraHarsha Svāsthya - AI Health & Vegan Wellness</title>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Firebase JS SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import {
+            getAuth,
+            signInAnonymously,
+            signInWithCustomToken,
+            onAuthStateChanged,
+            createUserWithEmailAndPassword,
+            signInWithEmailAndPassword
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import {
+            getFirestore,
+            doc,
+            setDoc,
+            getDoc,
+            collection,
+            onSnapshot
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- CONFIG & INITIALIZATION ---
+
+        let db, auth, app, userId, appId;
+        const GEMINI_API_URL = `https://generativelaanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=`; // API key is empty string
+        
+        // --- MOCK CURRENCY RATES ---
+        const MOCK_RATES = {
+            'INR': { 'USD': 0.012, 'EUR': 0.011, 'GBP': 0.0095, 'INR': 1 },
+            'USD': { 'INR': 83.50, 'EUR': 0.92, 'GBP': 0.79, 'USD': 1 },
+            'EUR': { 'INR': 90.75, 'USD': 1.08, 'GBP': 0.85, 'EUR': 1 },
+            'GBP': { 'INR': 105.70, 'USD': 1.26, 'EUR': 1.17, 'GBP': 1 }
+        };
+
+        // Chat history for the AI assistant
+        let chatHistory = [];
+        const systemInstruction = {
+            parts: [{
+                text: "You are 'Svāsthya Sahāyak,' an expert AI assistant for the ChitraHarsha Svāsthya app. You specialize in health, fitness, and vegan nutrition. You must provide safe, encouraging, and informative advice. You must follow Indian health guidelines and be aware of Indian government health policies. Do not provide medical diagnoses. Your tone is professional, friendly, and supportive."
+            }]
+        };
+
+        // --- STYLES ---
+        const style = document.createElement('style');
+        style.textContent = `
+            @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+            body {
+                font-family: 'Inter', sans-serif;
+            }
+            .modal-backdrop {
+                background-color: rgba(0, 0, 0, 0.7);
+                backdrop-filter: blur(8px);
+            }
+            .glow-shadow {
+                box-shadow: 0 0 15px rgba(52, 211, 153, 0.4), 0 0 5px rgba(52, 211, 153, 0.3);
+            }
+            .btn-primary {
+                @apply bg-green-500 text-white font-semibold py-3 px-6 rounded-lg transition-all duration-300 hover:bg-green-600 hover:shadow-lg hover:shadow-green-500/50 transform hover:-translate-y-0.5;
+            }
+            .btn-secondary {
+                @apply bg-gray-700 text-white font-medium py-2 px-5 rounded-lg transition-all duration-300 hover:bg-gray-600;
+            }
+            
+            /* Chatbot UI */
+            .chat-bubble {
+                @apply p-3 rounded-lg max-w-xs md:max-w-md;
+            }
+            .chat-user {
+                @apply bg-blue-600 text-white rounded-br-none ml-auto;
+            }
+            .chat-model {
+                @apply bg-gray-700 text-white rounded-bl-none;
+            }
+            .chat-loading {
+                @apply bg-gray-700 text-white rounded-bl-none;
+            }
+            .chat-loading::after {
+                content: '...';
+                display: inline-block;
+                animation: dots 1s steps(3, end) infinite;
+            }
+            @keyframes dots {
+                0%, 20% { content: '.'; }
+                40% { content: '..'; }
+                60%, 100% { content: '...'; }
+            }
+        `;
+        document.head.appendChild(style);
+
+        // --- MODAL & NAVIGATION LOGIC ---
+
+        function openModal(modalId) {
+            const modal = document.getElementById(modalId);
+            if (modal) {
+                modal.classList.remove('hidden');
+                modal.classList.add('flex');
+            }
+        }
+
+        function closeModal(modalId) {
+            const modal = document.getElementById(modalId);
+            if (modal) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            }
+        }
+
+        function switchTab(modalId, tabName) {
+            const modal = document.getElementById(modalId);
+            if (!modal) return;
+
+            // Hide all tab contents
+            modal.querySelectorAll('[data-tab-content]').forEach(content => {
+                content.classList.add('hidden');
+            });
+            // Deactivate all tab buttons
+            modal.querySelectorAll('[data-tab-for]').forEach(button => {
+                button.classList.remove('bg-green-500', 'text-white');
+                button.classList.add('bg-gray-700', 'text-gray-300');
+            });
+
+            // Show selected tab content
+            const content = modal.querySelector(`[data-tab-content="${tabName}"]`);
+            if (content) {
+                content.classList.remove('hidden');
+            }
+            // Activate selected tab button
+            const button = modal.querySelector(`[data-tab-for="${tabName}"]`);
+            if (button) {
+                button.classList.add('bg-green-500', 'text-white');
+                button.classList.remove('bg-gray-700', 'text-gray-300');
+            }
+        }
+        
+        // Show a temporary message to the user
+        function showMessage(message, type = 'success') {
+            const container = document.getElementById('message-container');
+            if (!container) return;
+
+            const color = type === 'success' ? 'bg-green-500' : 'bg-red-500';
+            const messageDiv = document.createElement('div');
+            messageDiv.className = `fixed top-20 right-5 ${color} text-white p-4 rounded-lg shadow-lg z-[100] transition-opacity duration-300`;
+            messageDiv.textContent = message;
+            
+            container.appendChild(messageDiv);
+
+            setTimeout(() => {
+                messageDiv.classList.add('opacity-0');
+                setTimeout(() => messageDiv.remove(), 300);
+            }, 3000);
+        }
+
+        // --- FIREBASE AUTHENTICATION ---
+
+        async function initializeFirebase() {
+            try {
+                // These are provided by the environment
+                const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+                appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+
+                if (!firebaseConfig) {
+                    console.error("Firebase config is missing.");
+                    showMessage("App configuration is missing. Please refresh.", "error");
+                    return;
+                }
+
+                app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+                setLogLevel('debug');
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        // User is signed in
+                        userId = user.uid;
+                        console.log("User is signed in with UID:", userId);
+                        updateLoginUI(user);
+                        // You could fetch user profile here
+                    } else {
+                        // User is signed out, try to sign in
+                        console.log("No user signed in. Attempting auth...");
+                        try {
+                            if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                                await signInWithCustomToken(auth, __initial_auth_token);
+                                console.log("Signed in with custom token.");
+                            } else {
+                                await signInAnonymously(auth);
+                                console.log("Signed in anonymously.");
+                            }
+                        } catch (error) {
+                            console.error("Auth error:", error);
+                            showMessage("Authentication failed. Please try again later.", "error");
+                        }
+                    }
+                });
+
+            } catch (error) {
+                console.error("Firebase initialization failed:", error);
+                showMessage("Failed to initialize app. Please refresh.", "error");
+            }
+        }
+        
+        function updateLoginUI(user) {
+            const loginButton = document.getElementById('login-nav-button');
+            const userMenu = document.getElementById('user-menu'); // Placeholder for a user menu
+            
+            if (user && !user.isAnonymous) {
+                let welcomeMessage = "Welcome, User"; // Default message
+                if (user.email) {
+                    welcomeMessage = `Welcome, ${user.email.split('@')[0]}`;
+                } else if (user.displayName) {
+                    welcomeMessage = `Welcome, ${user.displayName}`;
+                }
+                loginButton.textContent = welcomeMessage;
+                loginButton.disabled = true;
+            } else {
+                 loginButton.textContent = 'Login / Register';
+                 loginButton.disabled = false;
+                 loginButton.onclick = () => openModal('login-modal');
+            }
+        }
+
+        async function handleRegister(event) {
+            event.preventDefault();
+            const email = document.getElementById('reg-email').value;
+            const password = document.getElementById('reg-password').value;
+            const name = document.getElementById('reg-name').value;
+            const goals = document.getElementById('reg-goals').value;
+
+            if (!email || !password || !name) {
+                showMessage("Please fill in all required fields.", "error");
+                return;
+            }
+
+            try {
+                const userCredential = await createUserWithEmailAndPassword(auth, email, password);
+                const user = userCredential.user;
+                
+                // Save additional info to Firestore
+                const userDocRef = doc(db, `artifacts/${appId}/users/${user.uid}/profile`, "data");
+                await setDoc(userDocRef, {
+                    email: user.email,
+                    name: name,
+                    fitnessGoals: goals,
+                    createdAt: new Date().toISOString()
+                });
+                
+                showMessage("Registration successful! You are now logged in.", "success");
+                closeModal('login-modal');
+                updateLoginUI(user);
+
+            } catch (error) {
+                console.error("Registration error:", error);
+                showMessage(`Registration failed: ${error.message}`, "error");
+            }
+        }
+
+        // --- MOCK CURRENCY CONVERSION ---
+        function handleCurrencyConvert(event) {
+            event.preventDefault();
+            const amount = parseFloat(document.getElementById('convert-amount').value);
+            const from = document.getElementById('convert-from').value;
+            const to = document.getElementById('convert-to').value;
+            const resultDiv = document.getElementById('convert-result');
+
+            if (isNaN(amount) || amount <= 0) {
+                resultDiv.textContent = "Please enter a valid amount.";
+                resultDiv.classList.add('text-red-400');
+                resultDiv.classList.remove('text-green-400');
+                return;
+            }
+
+            const rate = MOCK_RATES[from] ? MOCK_RATES[from][to] : null;
+            if (rate) {
+                const result = (amount * rate).toFixed(2);
+                resultDiv.textContent = `${amount} ${from} = ${result} ${to}`;
+                resultDiv.classList.remove('text-red-400');
+                resultDiv.classList.add('text-green-400');
+            } else {
+                resultDiv.textContent = "Conversion rate not available.";
+                resultDiv.classList.add('text-red-400');
+                resultDiv.classList.remove('text-green-400');
+            }
+        }
+
+        async function handleLogin(event) {
+            event.preventDefault();
+            const email = document.getElementById('login-email').value;
+            const password = document.getElementById('login-password').value;
+
+            try {
+                const userCredential = await signInWithEmailAndPassword(auth, email, password);
+                showMessage("Login successful!", "success");
+                closeModal('login-modal');
+                updateLoginUI(userCredential.user);
+
+            } catch (error) {
+                console.error("Login error:", error);
+                showMessage(`Login failed: ${error.message}`, "error");
+            }
+        }
+        
+        async function handleCareerRegister(event) {
+            event.preventDefault();
+            // This is a prototype, so we'll just validate and show success.
+            // In a real app, this would send data to a secure backend/Firestore collection.
+            const name = document.getElementById('career-name').value;
+            const email = document.getElementById('career-email').value;
+            const department = document.getElementById('career-department').value;
+
+            if (!name || !email || !department) {
+                showMessage("Please fill in all required fields.", "error");
+                return;
+            }
+            
+            // Simulate submission
+            console.log("Career Application Submitted:", {
+                name, email, department,
+                mobile: document.getElementById('career-mobile').value,
+                address: document.getElementById('career-address').value,
+                city: document.getElementById('career-city').value,
+                state: document.getElementById('career-state').value,
+                pincode: document.getElementById('career-pincode').value,
+                idProof: document.getElementById('career-id-proof').files[0]?.name || 'N/A'
+            });
+            
+            showMessage("Application submitted successfully! We will contact you via email.", "success");
+            closeModal('login-modal');
+        }
+        
+        // --- GEMINI API CALL (with Exponential Backoff) ---
+
+        async function fetchGemini(payload, maxRetries = 5) {
+            let attempt = 0;
+            let delay = 1000; // 1 second
+
+            while (attempt < maxRetries) {
+                try {
+                    const response = await fetch(GEMINI_API_URL, {
+                        method: 'POST',
+                        headers: {
+                            'Content-Type': 'application/json',
+                        },
+                        body: JSON.stringify(payload),
+                    });
+
+                    if (response.ok) {
+                        const result = await response.json();
+                        if (result.candidates && result.candidates.length > 0) {
+                            if (result.candidates[0].content?.parts?.[0]?.text) {
+                                 return result.candidates[0].content.parts[0].text;
+                            }
+                        }
+                        // Handle cases where response is OK but content is missing
+                        throw new Error("Invalid response structure from API.");
+                    } else if (response.status === 429) {
+                        // Throttling
+                        console.warn(`API throttling. Retrying in ${delay}ms...`);
+                        await new Promise(resolve => setTimeout(resolve, delay));
+                        delay *= 2; // Exponential backoff
+                        attempt++;
+                    } else {
+                        // Other HTTP errors
+                        const errorBody = await response.text();
+                        console.error(`API Error: ${response.status}`, errorBody);
+                        throw new Error(`API request failed with status ${response.status}`);
+                    }
+                } catch (error) {
+                    console.error("Fetch error:", error);
+                    if (attempt >= maxRetries - 1) {
+                         throw error; // Throw after last retry
+                    }
+                    await new Promise(resolve => setTimeout(resolve, delay));
+                    delay *= 2;
+                    attempt++;
+                }
+            }
+            throw new Error("API call failed after all retries.");
+        }
+
+        // --- AI CHATBOT LOGIC ---
+
+        function renderChatHistory() {
+            const chatBody = document.getElementById('chat-body');
+            chatBody.innerHTML = ''; // Clear previous messages
+            
+            chatHistory.forEach(msg => {
+                const bubble = document.createElement('div');
+                bubble.className = `chat-bubble mb-2 ${msg.role === 'user' ? 'chat-user' : 'chat-model'}`;
+                
+                // Basic markdown-like formatting for newlines
+                bubble.innerHTML = msg.parts[0].text.replace(/\n/g, '<br>'); 
+                
+                chatBody.appendChild(bubble);
+            });
+            // Scroll to bottom
+            chatBody.scrollTop = chatBody.scrollHeight;
+        }
+
+        async function handleChatSubmit(event) {
+            event.preventDefault();
+            const input = document.getElementById('chat-input');
+            const userInput = input.value.trim();
+            if (!userInput) return;
+
+            // Add user message to history and render
+            chatHistory.push({ role: 'user', parts: [{ text: userInput }] });
+            renderChatHistory();
+            input.value = '';
+
+            // Add loading indicator
+            const loadingBubble = document.createElement('div');
+            loadingBubble.className = 'chat-bubble chat-loading mb-2';
+            loadingBubble.textContent = 'Svāsthya Sahāyak is thinking';
+            document.getElementById('chat-body').appendChild(loadingBubble);
+            document.getElementById('chat-body').scrollTop = document.getElementById('chat-body').scrollHeight;
+
+
+            try {
+                // Construct payload
+                const payload = {
+                    contents: [...chatHistory],
+                    systemInstruction: systemInstruction,
+                    tools: [{ "google_search": {} }] // Enable Google Search grounding
+                };
+                
+                const modelResponse = await fetchGemini(payload);
+                
+                // Remove loading bubble
+                loadingBubble.remove();
+                
+                // Add model response to history and render
+                chatHistory.push({ role: 'model', parts: [{ text: modelResponse }] });
+                renderChatHistory();
+
+            } catch (error) {
+                console.error("Chatbot error:", error);
+                loadingBubble.remove();
+                // Show error in chat
+                chatHistory.push({ role: 'model', parts: [{ text: "Sorry, I encountered an error. Please try again." }] });
+                renderChatHistory();
+            }
+        }
+        
+        // --- "FOOD LENS" (IMAGE ANALYSIS) LOGIC ---
+        
+        async function handleImageUpload(event) {
+            const file = event.target.files[0];
+            if (!file) return;
+
+            // Check file type
+            if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+                showMessage("Please upload a JPG, PNG, or WEBP image.", "error");
+                return;
+            }
+
+            const resultDiv = document.getElementById('food-lens-result');
+            const preview = document.getElementById('food-lens-preview');
+            
+            // Show preview
+            const previewUrl = URL.createObjectURL(file);
+            preview.src = previewUrl;
+            preview.classList.remove('hidden');
+
+            resultDiv.innerHTML = `<div class="flex items-center space-x-2 text-gray-300">
+                <svg class="animate-spin h-5 w-5" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                <span>Analyzing food... This may take a moment.</span>
+            </div>`;
+
+            // Convert file to base64
+            const reader = new FileReader();
+            reader.readAsDataURL(file);
+            reader.onloadend = async () => {
+                const base64Data = reader.result.split(',')[1];
+                
+                const payload = {
+                    contents: [
+                        {
+                            role: "user",
+                            parts: [
+                                { "text": "Analyze this food image. What is it? What are its estimated nutritional facts (calories, protein, carbs, fats) per 100g? Provide a brief health summary and confirm if it's vegan or not." },
+                                {
+                                    "inlineData": {
+                                        "mimeType": file.type,
+                                        "data": base64Data
+                                    }
+                                }
+                            ]
+                        }
+                    ]
+                };
+
+                try {
+                    const modelResponse = await fetchGemini(payload);
+                    // Format response
+                    resultDiv.innerHTML = `
+                        <h4 class="text-xl font-semibold text-green-400 mb-2">Analysis Complete</h4>
+                        <div class="prose prose-invert text-gray-200">${modelResponse.replace(/\n/g, '<br>')}</div>
+                    `;
+                } catch (error) {
+                     console.error("Food Lens error:", error);
+                     resultDiv.innerHTML = `<p class="text-red-400">Sorry, the analysis failed. Please try again.</p>`;
+                }
+            };
+            
+            reader.onerror = (error) => {
+                 console.error("File reading error:", error);
+                 resultDiv.innerHTML = `<p class="text-red-400">Error reading file. Please try again.</p>`;
+            };
+        }
+        
+        // --- FILL DUMMY CONTENT ---
+        function fillPolicyData() {
+            // In a real app, this would be fetched from Firestore or hardcoded more extensively
+            document.getElementById('faq-content').innerHTML = `
+                <div class="space-y-4">
+                    <div>
+                        <h4 class="font-semibold text-lg text-green-400">1. What is ChitraHarsha Svāsthya?</h4>
+                        <p class="text-gray-300">We are an all-in-one AI-powered health, fitness, and vegan wellness platform, proudly Made in India.</p>
+                    </div>
+                    <div>
+                        <h4 class="font-semibold text-lg text-green-400">2. Is my data secure?</h4>
+                        <p class="text-gray-300">Yes. We use cutting-edge technology, including blockchain principles and robust encryption, all compliant with Indian IT rules and regulations.</p>
+                    </div>
+                    <div>
+                        <h4 class="font-semibold text-lg text-green-400">3. What is the Freemium model?</h4>
+                        <p class="text-gray-300">Our free plan gives you access to basic features. Our Pro plan unlocks advanced AI insights, personalized plans, and more.</p>
+                    </div>
+                </div>
+            `;
+            document.getElementById('privacy-content').innerHTML = `
+                <h3 class="text-xl font-bold text-green-400 mb-4">Privacy Policy</h3>
+                <p class="text-gray-300 mb-2">Last updated: ${new Date().toLocaleDateString()}</p>
+                <p class="text-gray-300 mb-4">ChitraHarsha Svāsthya ("us", "we", or "our") operates this web app. This page informs you of our policies regarding the collection, use, and disclosure of personal data when you use our Service and the choices you have associated with that data.</p>
+                <p class="text-gray-300 mb-4">We use your data to provide and improve the Service. By using the Service, you agree to the collection and use of information in accordance with this policy and in compliance with all applicable Indian laws, including the Digital Personal Data Protection Act (DPDP Act).</p>
+                <h4 class="font-semibold text-lg text-green-400 mt-4">Data We Collect</h4>
+                <p class="text-gray-300">We collect several different types of information for various purposes, including Personal Identifiable Information (PII) as defined by Indian law.</p>
+                <h4 class="font-semibold text-lg text-green-400 mt-4">Security</h4>
+                <p class="text-gray-300">The security of your data is paramount. We utilize government-approved cloud databases, advanced encryption, and conduct regular security audits, including dark web monitoring and phishing protection, to safeguard your information.</p>
+            `;
+            document.getElementById('terms-content').innerHTML = `
+                <h3 class="text-xl font-bold text-green-400 mb-4">Terms & Conditions</h3>
+                <p class="text-gray-300 mb-2">Please read these Terms and Conditions ("Terms", "Terms and Conditions") carefully before using the ChitraHarsha Svāsthya web app (the "Service").</p>
+                <p class="text-gray-300 mb-4">Your access to and use of the Service is conditioned on your acceptance of and compliance with these Terms. These Terms apply to all visitors, users, and others who access or use the Service.</p>
+                <h4 class="font-semibold text-lg text-green-400 mt-4">Governing Law</h4>
+                <p class="text-gray-300">These Terms shall be governed and construed in accordance with the laws of India, without regard to its conflict of law provisions.</p>
+                <h4 class="font-semibold text-lg text-green-400 mt-4">Freemium Service</h4>
+                <p class="text-gray-300">We offer both free and paid ("Pro") tiers. Features and limitations are subject to change. Payments can be made via our secure gateway, "The ChitraHarsha VPK Pay," or using our "CHC" cryptocurrency token.</p>
+            `;
+        }
+
+        // --- ATTACH EVENT LISTENERS ON DOM LOAD ---
+
+        document.addEventListener('DOMContentLoaded', () => {
+            initializeFirebase();
+            fillPolicyData();
+
+            // Modal Triggers
+            document.getElementById('login-nav-button').addEventListener('click', () => openModal('login-modal'));
+            document.getElementById('ai-chat-button').addEventListener('click', () => openModal('chat-modal'));
+            document.getElementById('food-lens-button').addEventListener('click', () => openModal('food-lens-modal'));
+            
+            // Close buttons
+            document.querySelectorAll('[data-close-modal]').forEach(button => {
+                button.addEventListener('click', () => {
+                    const modalId = button.getAttribute('data-close-modal');
+                    closeModal(modalId);
+                });
+            });
+
+            // Login/Register Tab switching
+            document.querySelectorAll('#login-modal [data-tab-for]').forEach(button => {
+                button.addEventListener('click', () => {
+                    const tabName = button.getAttribute('data-tab-for');
+                    switchTab('login-modal', tabName);
+                });
+            });
+            
+            // Form Submissions
+            document.getElementById('register-form').addEventListener('submit', handleRegister);
+            document.getElementById('login-form').addEventListener('submit', handleLogin);
+            document.getElementById('chat-form').addEventListener('submit', handleChatSubmit);
+            
+            // Image Upload
+            document.getElementById('food-lens-upload').addEventListener('change', handleImageUpload);
+            
+            // Policy Modals
+            document.getElementById('faq-button').addEventListener('click', () => openModal('faq-modal'));
+            document.getElementById('privacy-button').addEventListener('click', () => openModal('privacy-modal'));
+            document.getElementById('terms-button').addEventListener('click', () => openModal('terms-modal'));
+            
+            // Download Modal
+            document.getElementById('download-client-button').addEventListener('click', () => openModal('download-modal'));
+            document.getElementById('mobile-download-button').addEventListener('click', () => openModal('download-modal'));
+            
+            // Payment Modals
+            document.querySelectorAll('[data-open-payment]').forEach(button => {
+               button.addEventListener('click', () => openModal('payment-modal')); 
+            });
+            
+            // Currency Converter
+            document.getElementById('currency-converter-button').addEventListener('click', () => openModal('currency-modal'));
+            document.getElementById('convert-form').addEventListener('submit', handleCurrencyConvert);
+            document.getElementById('pro-login-form').addEventListener('submit', (e) => {
+                e.preventDefault();
+                showMessage("Pro login successful (simulated).", "success");
+                closeModal('login-modal');
+            });
+            document.getElementById('career-form').addEventListener('submit', handleCareerRegister);
+
+
+            // Mobile Nav
+            const mobileMenuButton = document.getElementById('mobile-menu-button');
+            const mobileMenu = document.getElementById('mobile-menu');
+            mobileMenuButton.addEventListener('click', () => {
+                mobileMenu.classList.toggle('hidden');
+            });
+        });
+
+    </script>
+</head>
+
+<body class="bg-gray-900 text-white font-inter">
+
+    <!-- Message Container -->
+    <div id="message-container" class="fixed top-5 right-5 z-[100]"></div>
+
+    <!-- Header -->
+    <nav class="bg-gray-900/80 backdrop-blur-md sticky top-0 z-40 shadow-lg shadow-green-900/20">
+        <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+            <div class="flex items-center justify-between h-20">
+                <!-- Logo & App Name -->
+                <div class="flex-shrink-0 flex items-center">
+                    <!-- SVG Logo: Leaf + CH -->
+                    <svg class="h-10 w-10 text-green-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14.828 14.828a4 4 0 01-5.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 14.5A2.5 2.5 0 0011.5 17h1A2.5 2.5 0 0015 14.5" />
+                    </svg>
+                    <span class="ml-2 text-2xl font-bold text-white">The ChitraHarsha <span class="text-green-400">Svāsthya</span></span>
+                </div>
+
+                <!-- Desktop Nav -->
+                <div class="hidden md:flex md:items-center md:space-x-6">
+                    <a href="#home" class="text-gray-300 hover:text-green-400 px-3 py-2 rounded-md text-sm font-medium transition-colors">Home</a>
+                    <a href="#features" class="text-gray-300 hover:text-green-400 px-3 py-2 rounded-md text-sm font-medium transition-colors">Features</a>
+                    <a href="#vegan" class="text-gray-300 hover:text-green-400 px-3 py-2 rounded-md text-sm font-medium transition-colors">Vegan Diet</a>
+                    <a href="#fitness" class="text-gray-300 hover:text-green-400 px-3 py-2 rounded-md text-sm font-medium transition-colors">Fitness</a>
+                    <a href="#blog" class="text-gray-300 hover:text-green-400 px-3 py-2 rounded-md text-sm font-medium transition-colors">Blog</a>
+                    <button id="download-client-button" class="text-gray-300 hover:text-green-400 px-3 py-2 rounded-md text-sm font-medium transition-colors">Download App</button>
+                    <button id="login-nav-button" class="bg-green-500 text-white px-4 py-2 rounded-lg text-sm font-semibold hover:bg-green-600 transition-all">Login / Register</button>
+                    <!-- "Made in India" pill -->
+                    <span class="bg-gradient-to-r from-orange-500 via-white to-green-500 text-transparent bg-clip-text font-bold text-sm px-3 py-1 rounded-full border-2 border-gray-600">
+                         Made in India
+                    </span>
+                </div>
+
+                <!-- Mobile Menu Button -->
+                <div class="md:hidden flex items-center">
+                    <button id="mobile-menu-button" class="inline-flex items-center justify-center p-2 rounded-md text-gray-400 hover:text-white hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-green-500">
+                        <span class="sr-only">Open main menu</span>
+                        <!-- Icon for menu (hamburger) -->
+                        <svg class="block h-6 w-6" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Mobile Menu, show/hide based on menu state. -->
+        <div class="md:hidden hidden" id="mobile-menu">
+            <div class="px-2 pt-2 pb-3 space-y-1 sm:px-3">
+                <a href="#home" class="text-gray-300 hover:bg-gray-700 hover:text-white block px-3 py-2 rounded-md text-base font-medium">Home</a>
+                <a href="#features" class="text-gray-300 hover:bg-gray-700 hover:text-white block px-3 py-2 rounded-md text-base font-medium">Features</a>
+                <a href="#vegan" class="text-gray-300 hover:bg-gray-700 hover:text-white block px-3 py-2 rounded-md text-base font-medium">Vegan Diet</a>
+                <a href="#fitness" class="text-gray-300 hover:bg-gray-700 hover:text-white block px-3 py-2 rounded-md text-base font-medium">Fitness</a>
+                <a href="#blog" class="text-gray-300 hover:bg-gray-700 hover:text-white block px-3 py-2 rounded-md text-base font-medium">Blog</a>
+                <button id="mobile-download-button" class="text-gray-300 hover:bg-gray-700 hover:text-white block w-full text-left px-3 py-2 rounded-md text-base font-medium">Download App</button>
+                <button onclick="openModal('login-modal')" class="bg-green-500 text-white w-full text-left block px-3 py-2 rounded-md text-base font-medium hover:bg-green-600 transition-all">Login / Register</button>
+            </div>
+        </div>
+    </nav>
+
+    <!-- Main Content -->
+    <main>
+        <!-- Hero Section -->
+        <section id="home" class="relative pt-24 pb-32 flex items-center justify-center text-center overflow-hidden">
+             <!-- Animated Gradient Background -->
+            <div class="absolute inset-0 w-full h-full bg-gradient-to-r from-gray-900 via-green-900/50 to-gray-900 animate-gradient-x"></div>
+            <style>
+                @keyframes gradient-x {
+                    0% { background-position: 0% 50%; }
+                    50% { background-position: 100% 50%; }
+                    100% { background-position: 0% 50%; }
+                }
+                .animate-gradient-x {
+                    background-size: 200% 200%;
+                    animation: gradient-x 15s ease infinite;
+                }
+            </style>
+            
+            <div class="relative z-10 max-w-4xl mx-auto px-4">
+                <h1 class="text-4xl md:text-6xl font-extrabold text-white leading-tight mb-6">
+                    Innovative <span class="text-green-400">Health & Vegan</span> Wellness,
+                    Powered by AI
+                </h1>
+                <p class="text-lg md:text-xl text-gray-300 mb-10 max-w-2xl mx-auto">
+                    AI-driven meal plans, smart fitness routines, and balanced vegan diets using green-conscious resources. Your future of health starts here.
+                </p>
+                <div class="flex flex-col sm:flex-row justify-center gap-4">
+                    <button class="btn-primary glow-shadow text-lg">Start Your Wellness Journey</button>
+                    <button id="ai-chat-button" class="bg-gray-800 border border-gray-600 text-white font-semibold py-3 px-6 rounded-lg transition-all duration-300 hover:bg-gray-700 hover:border-gray-500 text-lg flex items-center justify-center space-x-2">
+                        <svg class="w-6 h-6" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"></path></svg>
+                        <span>Chat with AI Assistant</span>
+                    </button>
+                </div>
+            </div>
+        </section>
+
+        <!-- Features Section -->
+        <section id="features" class="py-20 bg-gray-900">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                <h2 class="text-3xl font-bold text-center text-white mb-4">Your All-in-One Wellness Toolkit</h2>
+                <p class="text-center text-lg text-gray-400 mb-12">Leveraging advanced AI/ML, NLP, and green-conscious solutions.</p>
+                <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-8">
+                    <!-- Feature Card 1: AI Meal Planner -->
+                    <div class="bg-gray-800 p-6 rounded-xl shadow-lg transform transition-all duration-300 hover:scale-105 hover:shadow-green-500/30">
+                        <div class="bg-green-500 text-white rounded-full h-12 w-12 flex items-center justify-center mb-4">
+                            <svg class="w-6 h-6" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"></path></svg>
+                        </div>
+                        <h3 class="text-xl font-semibold text-white mb-2">AI Meal Planner</h3>
+                        <p class="text-gray-400">Get personalized vegan meal plans that balance your diet, powered by advanced NLP models.</p>
+                    </div>
+                    <!-- Feature Card 2: Smart Workouts -->
+                    <div class="bg-gray-800 p-6 rounded-xl shadow-lg transform transition-all duration-300 hover:scale-105 hover:shadow-green-500/30">
+                        <div class="bg-green-500 text-white rounded-full h-12 w-12 flex items-center justify-center mb-4">
+                            <svg class="w-6 h-6" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                        </div>
+                        <h3 class="text-xl font-semibold text-white mb-2">Smart Workouts</h3>
+                        <p class="text-gray-400">AI-generated fitness routines that adapt to your progress and goals, from yoga to HIIT.</p>
+                    </div>
+                    <!-- Feature Card 3: Green Resource Tracker -->
+                    <div class="bg-gray-800 p-6 rounded-xl shadow-lg transform transition-all duration-300 hover:scale-105 hover:shadow-green-500/30">
+                        <div class="bg-green-500 text-white rounded-full h-12 w-12 flex items-center justify-center mb-4">
+                            <svg class="w-6 h-6" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 11a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+                        </div>
+                        <h3 class="text-xl font-semibold text-white mb-2">Green Resource Tracker</h3>
+                        <p class="text-gray-400">Understand the carbon footprint of your food choices with our innovative green tracker.</p>
+                    </div>
+                    <!-- Feature Card 4: Food Lens -->
+                    <div class="bg-gray-800 p-6 rounded-xl shadow-lg transform transition-all duration-300 hover:scale-105 hover:shadow-green-500/30">
+                        <div class="bg-green-500 text-white rounded-full h-12 w-12 flex items-center justify-center mb-4">
+                            <svg class="w-6 h-6" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"></path><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"></path></svg>
+                        </div>
+                        <h3 class="text-xl font-semibold text-white mb-2">AI Food Lens</h3>
+                        <p class="text-gray-400">Scan your food with your camera for instant nutritional info. (Click to try!)</p>
+                        <button id="food-lens-button" class="mt-4 text-green-400 font-medium">Scan Food Now &rarr;</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+        
+        <!-- Vegan Section -->
+        <section id="vegan" class="py-20 bg-gray-800">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col md:flex-row items-center gap-12">
+                <div class="md:w-1/2">
+                    <img src="https://placehold.co/600x400/22c55e/1f2937?text=Balanced+Vegan+Plate" alt="Balanced Vegan Plate" class="rounded-xl shadow-2xl glow-shadow w-full">
+                </div>
+                <div class="md:w-1/2">
+                    <h2 class="text-3xl font-bold text-white mb-4">Embrace a <span class="text-green-400">Balanced Vegan Diet</span></h2>
+                    <p class="text-gray-300 text-lg mb-6">
+                        Discover the power of plant-based eating. Our AI helps you build delicious, nutritionally complete vegan meals that are good for you and the planet. We provide solutions, not just recipes.
+                    </p>
+                    <ul class="space-y-3 text-gray-300 mb-8">
+                        <li class="flex items-center space-x-3">
+                            <svg class="w-5 h-5 text-green-500" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"></path></svg>
+                            <span>AI-Verified Balanced Nutrition</span>
+                        </li>
+                        <li class="flex items-center space-x-3">
+                            <svg class="w-5 h-5 text-green-500" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"></path></svg>
+                            <span>Sustainable & Green Food Sourcing</span>
+                        </li>
+                         <li class="flex items-center space-x-3">
+                            <svg class="w-5 h-5 text-green-500" fill="currentColor" viewBox="0 0 20 20"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clip-rule="evenodd"></path></svg>
+                            <span>Recipes from Top Vegan Trainers</span>
+                        </li>
+                    </ul>
+                    <a href="#blog" class="btn-primary">Explore Vegan Recipes</a>
+                </div>
+            </div>
+        </section>
+
+        <!-- Pricing Section -->
+        <section id="pricing" class="py-20 bg-gray-900">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                <h2 class="text-3xl font-bold text-center text-white mb-4">Our Freemium Plans</h2>
+                <p class="text-center text-lg text-gray-400 mb-12">Start for free. Upgrade for advanced AI and personalization.</p>
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-8 max-w-4xl mx-auto">
+                    <!-- Free Plan -->
+                    <div class="bg-gray-800 p-8 rounded-xl shadow-lg border-2 border-gray-700">
+                        <h3 class="text-2xl font-semibold text-white mb-2">Free</h3>
+                        <p class="text-gray-400 mb-6">Basic AI guidance and trackers.</p>
+                        <div class="text-4xl font-bold text-white mb-6">₹0 <span class="text-lg font-normal text-gray-400">/mo</span></div>
+                        <ul class="space-y-3 text-gray-300 mb-8">
+                            <li class="flex items-center space-x-3">✓ Standard AI Chatbot</li>
+                            <li class="flex items-center space-x-3">✓ Basic Meal Tracker</li>
+                            <li class="flex items-center space-x-3">✓ Community Access</li>
+                        </ul>
+                        <button class="w-full bg-gray-700 text-white font-medium py-3 px-6 rounded-lg transition-all duration-300 hover:bg-gray-600">Get Started</button>
+                    </div>
+                    <!-- Pro Plan (Most Popular) -->
+                    <div class="bg-gradient-to-b from-green-800 to-gray-800 p-8 rounded-xl shadow-2xl border-2 border-green-500 relative glow-shadow">
+                        <span class="absolute top-0 -translate-y-1/2 bg-green-500 text-white text-xs font-bold px-3 py-1 rounded-full uppercase">Most Popular</span>
+                        <h3 class="text-2xl font-semibold text-white mb-2">Pro</h3>
+                        <p class="text-green-200 mb-6">Advanced AI, personalized plans.</p>
+                        <div class="text-4xl font-bold text-white mb-6">₹499 <span class="text-lg font-normal text-gray-400">/mo</span></div>
+                         <button id="currency-converter-button" class="text-center text-gray-300 mb-6 hover:text-green-400 transition-colors">(Approx $6 USD /mo - Click to convert)</button>
+                        <ul class="space-y-3 text-white mb-8">
+                            <li class="flex items-center space-x-3">✓ Advanced AI (LLM) Coach</li>
+                            <li class="flex items-center space-x-3">✓ Personalized Meal & Fitness Plans</li>
+                            <li class="flex items-center space-x-3">✓ AI Food Lens (Unlimited Scans)</li>
+                            <li class="flex items-center space-x-3">✓ Green Resource Tracking</li>
+                        </ul>
+                        <button data-open-payment="true" class="w-full btn-primary">Choose Pro</button>
+                    </div>
+                    <!-- Enterprise/Trainer Plan -->
+                    <div class="bg-gray-800 p-8 rounded-xl shadow-lg border-2 border-gray-700">
+                        <h3 class="text-2xl font-semibold text-white mb-2">Professional</h3>
+                        <p class="text-gray-400 mb-6">For Trainers & Nutritionists.</p>
+                        <div class="text-4xl font-bold text-white mb-6">Contact Us</div>
+                        <ul class="space-y-3 text-gray-300 mb-8">
+                            <li class="flex items-center space-x-3">✓ Manage Your Clients</li>
+                            <li class="flex items-center space-x-3">✓ Professional Tools & Analytics</li>
+                            <li class="flex items-center space-x-3">✓ Priority Support</li>
+                        </ul>
+                        <button class="w-full bg-gray-700 text-white font-medium py-3 px-6 rounded-lg transition-all duration-300 hover:bg-gray-600">Contact Sales</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+        
+        <!-- Blog Section -->
+        <section id="blog" class="py-20 bg-gray-800">
+            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+                 <h2 class="text-3xl font-bold text-center text-white mb-12">Latest from Our Blog</h2>
+                 <div class="grid grid-cols-1 md:grid-cols-3 gap-8">
+                    <!-- Blog Post 1 -->
+                    <div class="bg-gray-900 rounded-lg overflow-hidden shadow-lg">
+                        <img src="https://placehold.co/600x400/1f2937/22c55e?text=Vegan+Myths" alt="Blog post image" class="w-full h-48 object-cover">
+                        <div class="p-6">
+                            <span class="text-xs font-semibold text-green-400 uppercase">Nutrition</span>
+                            <h3 class="text-xl font-semibold text-white my-2">Top 5 Vegan Myths Debunked by AI</h3>
+                            <p class="text-gray-400 text-sm mb-4">Our AI assistant tackles common misconceptions about the vegan diet using the latest scientific data.</p>
+                            <a href="#" class="text-green-500 hover:text-green-400 font-medium">Read More &rarr;</a>
+                        </div>
+                    </div>
+                    <!-- Blog Post 2 -->
+                    <div class="bg-gray-900 rounded-lg overflow-hidden shadow-lg">
+                        <img src="https://placehold.co/600x400/1f2937/22c55e?text=Green+Fitness" alt="Blog post image" class="w-full h-48 object-cover">
+                        <div class="p-6">
+                            <span class="text-xs font-semibold text-green-400 uppercase">Fitness & Green</span>
+                            <h3 class="text-xl font-semibold text-white my-2">Fitness for You, and the Planet</h3>
+                            <p class="text-gray-400 text-sm mb-4">How your workout routine can become more sustainable. Innovative solutions for a green-conscious lifestyle.</p>
+                            <a href="#" class="text-green-500 hover:text-green-400 font-medium">Read More &rarr;</a>
+                        </div>
+                    </div>
+                    <!-- Blog Post 3 -->
+                    <div class="bg-gray-900 rounded-lg overflow-hidden shadow-lg">
+                        <img src="https://placehold.co/600x400/1f2937/22c55e?text=AI+Health" alt="Blog post image" class="w-full h-48 object-cover">
+                        <div class="p-6">
+                            <span class="text-xs font-semibold text-green-400 uppercase">Technology</span>
+                            <h3 class="text-xl font-semibold text-white my-2">The Future is Here: AI in Personal Health</h3>
+                            <p class="text-gray-400 text-sm mb-4">A look inside the advanced ML models and LLMs that power ChitraHarsha Svāsthya.</p>
+                            <a href="#" class="text-green-500 hover:text-green-400 font-medium">Read More &rarr;</a>
+                        </div>
+                    </div>
+                 </div>
+            </div>
+        </section>
+
+        <!-- Footer -->
+        <footer class="bg-gray-900 border-t border-gray-700">
+            <div class="max-w-7xl mx-auto py-12 px-4 sm:px-6 lg:px-8">
+                <!-- Get in Touch -->
+                <div class_="mb-12">
+                     <h3 class="text-2xl font-bold text-center text-white mb-6">Get in Touch</h3>
+                     <form class="max-w-lg mx-auto grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                            <label for="footer-name" class="sr-only">Name</label>
+                            <input type="text" id="footer-name" placeholder="Your Name" class="w-full bg-gray-800 border-gray-700 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                        </div>
+                         <div>
+                            <label for="footer-email" class="sr-only">Email</label>
+                            <input type="email" id="footer-email" placeholder="Your Email" class="w-full bg-gray-800 border-gray-700 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                        </div>
+                        <div class="md:col-span-2">
+                             <label for="footer-message" class="sr-only">Message</label>
+                             <textarea id="footer-message" rows="4" placeholder="Your Message" class="w-full bg-gray-800 border-gray-700 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500"></textarea>
+                        </div>
+                        <div class="md:col-span-2 text-center">
+                            <button type="submit" class="btn-primary px-8">Send Message</button>
+                        </div>
+                     </form>
+                </div>
+                
+                <!-- Footer Links -->
+                <div class="mt-12 pt-8 border-t border-gray-800 flex flex-col md:flex-row justify-between items-center">
+                    <div class="flex space-x-6 mb-4 md:mb-0">
+                        <button id="faq-button" class="text-gray-400 hover:text-green-400 text-sm font-medium">FAQs</button>
+                        <button id="privacy-button" class="text-gray-400 hover:text-green-400 text-sm font-medium">Privacy Policy</button>
+                        <button id="terms-button" class="text-gray-400 hover:text-green-400 text-sm font-medium">Terms & Conditions</button>
+                        <a href="#" class="text-gray-400 hover:text-green-400 text-sm font-medium">Contact Us</a>
+                    </div>
+                    <div class="text-gray-500 text-sm">
+                        &copy; 2025 ChitraHarsha Svāsthya (VPK Ventures). All rights reserved. <br class="sm:hidden"> Proudly Made in India.
+                    </div>
+                </div>
+                <div class="text-center text-gray-600 text-xs mt-4">
+                    Compliant with Indian Government IT Rules, Acts, and Policies. Our platform uses Google Cloud and advanced security protocols.
+                </div>
+            </div>
+        </footer>
+    </main>
+    
+    <!-- 
+    ============================================================
+    MODALS
+    ============================================================
+    -->
+
+    <!-- Modal: Login / Register -->
+    <div id="login-modal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 modal-backdrop">
+        <div class="bg-gray-800 w-full max-w-md p-6 rounded-2xl shadow-2xl glow-shadow relative border border-green-700">
+            <button data-close-modal="login-modal" class="absolute top-4 right-4 text-gray-400 hover:text-white">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+
+            <!-- Tabs -->
+            <div class="flex border-b border-gray-700 mb-6">
+                <button data-tab-for="login" class="flex-1 py-3 font-medium bg-green-500 text-white rounded-t-lg">User Login</button>
+                <button data-tab-for="register" class="flex-1 py-3 font-medium bg-gray-700 text-gray-300 rounded-t-lg">New User</button>
+                <button data-tab-for="pro" class="flex-1 py-3 font-medium bg-gray-700 text-gray-300 rounded-t-lg">Pro/Admin</button>
+                <button data-tab-for="careers" class="flex-1 py-3 font-medium bg-gray-700 text-gray-300 rounded-t-lg">Careers</button>
+            </div>
+
+            <!-- Tab Content: User Login -->
+            <div data-tab-content="login">
+                <form id="login-form" class="space-y-4">
+                    <h3 class="text-xl font-semibold text-white mb-4">Welcome Back</h3>
+                    <div>
+                        <label for="login-email" class="block text-sm font-medium text-gray-300 mb-1">Email</label>
+                        <input type="email" id="login-email" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <div>
+                        <label for="login-password" class="block text-sm font-medium text-gray-300 mb-1">Password</label>
+                        <input type="password" id="login-password" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <button type="submit" class="w-full btn-primary">Login</button>
+                    <div class="flex items-center justify-between mt-4">
+                         <button type="button" class="text-sm text-green-400 hover:underline">Use Passkey</button>
+                         <button type="button" class="text-sm text-green-400 hover:underline">Login with OTP</button>
+                    </div>
+                </form>
+            </div>
+
+            <!-- Tab Content: New User Registration -->
+            <div data-tab-content="register" class="hidden">
+                 <form id="register-form" class="space-y-4">
+                    <h3 class="text-xl font-semibold text-white mb-4">Create Your Account</h3>
+                    <p class="text-sm text-gray-400 -mt-2 mb-4">This is the public user registration. For professional roles, see the 'Pro/Admin' tab.</p>
+                    <div>
+                        <label for="reg-name" class="block text-sm font-medium text-gray-300 mb-1">Full Name</label>
+                        <input type="text" id="reg-name" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <div>
+                        <label for="reg-email" class="block text-sm font-medium text-gray-300 mb-1">Email</label>
+                        <input type="email" id="reg-email" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <div>
+                        <label for="reg-password" class="block text-sm font-medium text-gray-300 mb-1">Password (min. 8 chars)</label>
+                        <input type="password" id="reg-password" required minlength="8" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                     <div>
+                        <label for="reg-goals" class="block text-sm font-medium text-gray-300 mb-1">Primary Goal (e.g., weight loss, balanced diet)</label>
+                        <input type="text" id="reg-goals" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <p class="text-xs text-gray-500">By registering, you agree to our Terms & Conditions and Privacy Policy. All data is secured via encryption and stored on Government-approved cloud infrastructure.</p>
+                    <button type="submit" class="w-full btn-primary">Create Account</button>
+                </form>
+            </div>
+            
+            <!-- Tab Content: Pro/Admin Login (from PDF) -->
+            <div data-tab-content="pro" class="hidden">
+                 <form id="pro-login-form" class="space-y-4">
+                    <h3 class="text-xl font-semibold text-white mb-4">Professional / Admin Login</h3>
+                    <div>
+                        <label for="pro-email" class="block text-sm font-medium text-gray-300 mb-1">Username (Email/Mobile No.)</label>
+                        <input type="text" id="pro-email" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <div>
+                        <label for="pro-password" class="block text-sm font-medium text-gray-300 mb-1">Password</label>
+                        <input type="password" id="pro-password" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                     <div>
+                        <label for="pro-passkey" class="block text-sm font-medium text-gray-300 mb-1">Passkey / Virtual ID</label>
+                        <input type="text" id="pro-passkey" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <button type="submit" class="w-full btn-primary">Secure Login</button>
+                    <div class="text-center text-sm text-gray-400 mt-4">
+                         To register as a professional, please <a href="#" class="text-green-400 hover:underline">contact us</a>.
+                    </div>
+                 </form>
+            </div>
+            
+            <!-- Tab Content: Career Registration (from PDF) -->
+            <div data-tab-content="careers" class="hidden">
+                 <form id="career-form" class="space-y-4 max-h-[60vh] overflow-y-auto pr-2">
+                    <h3 class="text-xl font-semibold text-white mb-4">Join Our Team</h3>
+                    <p class="text-sm text-gray-400 -mt-2 mb-4">Apply for a role at ChitraHarsha VPK Ventures. (This is a prototype application form).</p>
+                    
+                    <h4 class="text-md font-semibold text-green-400 border-b border-gray-600 pb-1">Basic Information</h4>
+                    <div>
+                        <label for="career-name" class="block text-sm font-medium text-gray-300 mb-1">Full Name</label>
+                        <input type="text" id="career-name" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <div>
+                        <label for="career-email" class="block text-sm font-medium text-gray-300 mb-1">Email</ID></label>
+                        <input type="email" id="career-email" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <div>
+                        <label for="career-mobile" class="block text-sm font-medium text-gray-300 mb-1">Mobile Number</label>
+                        <input type="tel" id="career-mobile" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                     <div>
+                        <label for="career-password" class="block text-sm font-medium text-gray-300 mb-1">Create Password</label>
+                        <input type="password" id="career-password" required minlength="8" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    
+                    <h4 class="text-md font-semibold text-green-400 border-b border-gray-600 pb-1 pt-4">Contact Details</h4>
+                    <div>
+                        <label for="career-address" class="block text-sm font-medium text-gray-300 mb-1">Address / Street</label>
+                        <input type="text" id="career-address" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    </div>
+                    <div class="grid grid-cols-3 gap-2">
+                        <div>
+                            <label for="career-city" class="block text-sm font-medium text-gray-300 mb-1">City</label>
+                            <input type="text" id="career-city" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                        </div>
+                        <div>
+                            <label for="career-state" class="block text-sm font-medium text-gray-300 mb-1">State</label>
+                            <input type="text" id="career-state" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                        </div>
+                        <div>
+                            <label for="career-pincode" class="block text-sm font-medium text-gray-300 mb-1">Pincode</label>
+                            <input type="text" id="career-pincode" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                        </div>
+                    </div>
+                    
+                    <h4 class="text-md font-semibold text-green-400 border-b border-gray-600 pb-1 pt-4">Application Details</h4>
+                    <div>
+                        <label for="career-department" class="block text-sm font-medium text-gray-300 mb-1">Select Department</label>
+                        <select id="career-department" required class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                            <option value="">-- Select a role --</option>
+                            <option value="hr">HR Department</option>
+                            <option value="finance">Finance Department</option>
+                            <option value="ceo">CEO Department</option>
+                            <option value="brainstorming">Brainstorming Sessions</option>
+                            <option value="data_analyst">Data Analyst</option>
+                            <option value="data_scientist">Data Scientist</option>
+                            <option value="research">Research & Development</option>
+                            <option value="shareholders">Shareholders Dept.</option>
+                            <option value="meeting">Meeting Rooms Dept.</option>
+                            <option value="cctv">CCTV Monitoring</option>
+                            <option value="design">Interior Designer</option>
+                            <option value="transport">Transport Dept.</option>
+                            <option value="emergency">Emergency Conditions</option>
+                            <option value="cleaning">Cleaning Staff</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label for="career-id-proof" class="block text-sm font-medium text-gray-300 mb-1">Upload ID Proof (Aadhaar/PAN)</label>
+                        <input type="file" id="career-id-proof" class="w-full text-sm text-gray-400 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-gray-600 file:text-white hover:file:bg-gray-500 cursor-pointer">
+                    </div>
+                    <p class="text-xs text-gray-500">Bank details will be collected securely *after* hiring via our internal portal. Do not enter bank details here.</p>
+                    
+                    <button type="submit" class="w-full btn-primary mt-4">Submit Application</button>
+                 </form>
+            </div>
+
+        </div>
+    </div>
+    
+    <!-- Modal: AI Chatbot -->
+    <div id="chat-modal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 modal-backdrop">
+        <div class="bg-gray-800 w-full max-w-lg h-[80vh] flex flex-col rounded-2xl shadow-2xl glow-shadow relative border border-green-700">
+            <!-- Header -->
+            <div class="flex items-center justify-between p-4 border-b border-gray-700">
+                <div class="flex items-center space-x-2">
+                    <svg class="h-8 w-8 text-green-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"></path></svg>
+                    <h3 class="text-xl font-semibold text-white">Svāsthya Sahāyak (AI)</h3>
+                </div>
+                 <button data-close-modal="chat-modal" class="text-gray-400 hover:text-white">
+                    <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                </button>
+            </div>
+            
+            <!-- Chat Body -->
+            <div id="chat-body" class="flex-1 p-4 overflow-y-auto space-y-4">
+                <!-- Initial message -->
+                <div class="chat-bubble chat-model">
+                    Hello! I'm your AI Health Assistant. How can I help you today? Ask me about vegan recipes, fitness plans, or nutritional advice.
+                </div>
+            </div>
+            
+            <!-- Input Form -->
+            <form id="chat-form" class="p-4 border-t border-gray-700">
+                <div class="flex items-center space-x-2">
+                    <input type="text" id="chat-input" placeholder="Ask about health, fitness, or vegan diets..." class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                    <button type="submit" class="btn-primary p-3">
+                        <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path></svg>
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+    
+    <!-- Modal: Currency Converter -->
+    <div id="currency-modal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 modal-backdrop">
+        <div class="bg-gray-800 w-full max-w-md p-6 rounded-2xl shadow-2xl glow-shadow relative border border-green-700">
+            <button data-close-modal="currency-modal" class="absolute top-4 right-4 text-gray-400 hover:text-white">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+            <h3 class="text-2xl font-semibold text-white mb-6">Live Currency Converter</h3>
+            <p class="text-gray-400 mb-6 text-sm">Rates are for demonstration purposes. A live API (e.g., Binance) would be used in production.</p>
+            <form id="convert-form" class="space-y-4">
+                <div>
+                    <label for="convert-amount" class="block text-sm font-medium text-gray-300 mb-1">Amount</label>
+                    <input type="number" id="convert-amount" value="499" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                </div>
+                <div class="flex items-center space-x-2">
+                    <div class="flex-1">
+                        <label for="convert-from" class="block text-sm font-medium text-gray-300 mb-1">From</label>
+                        <select id="convert-from" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                            <option value="INR">INR (₹)</option>
+                            <option value="USD">USD ($)</option>
+                            <option value="EUR">EUR (€)</option>
+                            <option value="GBP">GBP (£)</option>
+                        </select>
+                    </div>
+                    <div class="pt-7">
+                        <svg class="w-6 h-6 text-gray-400" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 7h12m0 0l-4-4m4 4l-4 4m-4 6H4m0 0l4 4m-4-4l4-4"></path></svg>
+                    </div>
+                    <div class="flex-1">
+                        <label for="convert-to" class="block text-sm font-medium text-gray-300 mb-1">To</label>
+                        <select id="convert-to" class="w-full bg-gray-700 border-gray-600 text-white rounded-lg p-3 focus:ring-2 focus:ring-green-500 focus:border-green-500">
+                            <option value="USD">USD ($)</option>
+                            <option value="INR">INR (₹)</option>
+                            <option value="EUR">EUR (€)</option>
+                            <option value="GBP">GBP (£)</option>
+                        </select>
+                    </div>
+                </div>
+                <button type="submit" class="w-full btn-primary">Convert</button>
+            </form>
+            <div id="convert-result" class="text-center text-xl font-semibold text-green-400 mt-6 min-h-[28px]">
+            </div>
+        </div>
+    </div>
+    
+    <!-- Modal: Generic Policy (FAQs) -->
+    <div id="faq-modal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 modal-backdrop">
+        <div class="bg-gray-800 w-full max-w-2xl p-6 rounded-2xl shadow-2xl relative border border-gray-700 max-h-[80vh] overflow-y-auto">
+            <button data-close-modal="faq-modal" class="absolute top-4 right-4 text-gray-400 hover:text-white">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+            <h3 class="text-2xl font-semibold text-white mb-6 text-green-400">Frequently Asked Questions</h3>
+            <div id="faq-content" class="text-gray-300"></div>
+        </div>
+    </div>
+    
+    <!-- Modal: Generic Policy (Privacy) -->
+    <div id="privacy-modal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 modal-backdrop">
+        <div class="bg-gray-800 w-full max-w-2xl p-6 rounded-2xl shadow-2xl relative border border-gray-700 max-h-[80vh] overflow-y-auto">
+            <button data-close-modal="privacy-modal" class="absolute top-4 right-4 text-gray-400 hover:text-white">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+            <div id="privacy-content" class="text-gray-300 prose prose-invert"></div>
+        </div>
+    </div>
+    
+    <!-- Modal: Generic Policy (Terms) -->
+    <div id="terms-modal" class="fixed inset-0 z-50 hidden items-center justify-center p-4 modal-backdrop">
+        <div class="bg-gray-800 w-full max-w-2xl p-6 rounded-2xl shadow-2xl relative border border-gray-700 max-h-[80vh] overflow-y-auto">
+            <button data-close-modal="terms-modal" class="absolute top-4 right-4 text-gray-400 hover:text-white">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+            </button>
+            <div id="terms-content" class="text-gray-300 prose prose-invert"></div>
+        </div>
+    </div>
+
+</body>
+</html>
